@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 高频数据及其衍生文件（来自授权数据平台，不公开）
+data/
+cache/
+factors/
+
+# 描述统计报告里列出了原始数据文件名（含导出批次号/疑似学号），暂不公开
+output/descriptive_stats.html
+
+# 第三方受版权保护的材料（论文、课件、题目、数据平台文档）
+literature/*.pdf
+高频数据课程课件/
+高频数据结构/
+题目/

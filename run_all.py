@@ -8,7 +8,7 @@
     第 3 步 src/step3_factor_analysis.py IC / RankIC / 五分组回测 / 换手率（t+1 开盘买入、t+2 开盘卖出）-> output/factor_analysis/*.parquet
     第 4 步 src/step4_report.py          汇总统计与 HTML 报告 -> output/factor_report.html
 
-额外参数会原样传给第 1 步，例如：run_all.py --force-pin --workers 32（另有 --force-gpin、--force-dpin、--force-pin-dt）
+额外参数会原样传给第 1 步，例如：run_all.py --force-pin --workers 32（另有 --force-gpin、--force-dpin、--force-pin-dt、--force-vpin）
 依赖：pandas、numpy、scipy、matplotlib、pyarrow。
 """
 import os

@@ -23,7 +23,7 @@
           四、单因子详细结果（按钮切换）
           （PIN 模型诊断：SHOW_PIN_DIAGNOSTICS = False 时不输出，默认关闭）
           （GPIN 模型诊断：SHOW_GPIN_DIAGNOSTICS = False 时不输出，默认关闭）
-      报告中 adjpin 因子显示为 “APIN”、dpin_base 显示为 “DPIN”（内部键名不变）；报告只包含 common.FACTORS 中的 11 个因子
+      报告中 adjpin 因子显示为 “APIN”、dpin_base 显示为 “DPIN”（内部键名不变）；报告只包含 common.FACTORS 中的 12 个因子
       （psos、psos_dt、dpin_disp、dpin_size 不参与评估）。
 
 统计口径：
@@ -59,7 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     ANALYSIS_DIR, BACKTEST_MIN_COVERAGE, BACKTEST_START, CACHE_DIR, DPIN_REG_WINDOW, DPIN_SMOOTH, FACTOR_LABELS, FACTORS,
     GPIN_MIN_OBS, GPIN_WINDOW, OUTPUT_DIR, PIN_DT_MIN_OBS, PIN_DT_WINDOW, PIN_MIN_OBS, PIN_WINDOW, TRADING_DAYS,
-    load_pin_data, log,
+    VPIN_BUCKETS_PER_DAY, VPIN_MIN_OBS, VPIN_N_BUCKETS, VPIN_SMOOTH, VPIN_WINDOW, load_pin_data, log,
 )
 from gpin_mle import (  # noqa: E402
     estimate_gpin_window, gp_bound_flags, gp_cpie, gp_loglik, gp_start_pool, gpin_of, gpin_scale,
@@ -96,10 +96,10 @@ CMAP_DIV = LinearSegmentedColormap.from_list(
     "blue_red", ["#184f95", "#5b95dc", C_MID, "#e8826a", "#b3261e"])
 FIG_DPI = 130
 
-# 仅用于报告展示的因子顺序：知情交易因子（PIN / APIN / GPIN / DPIN）在前，其余因子保持 FACTORS 中的相对顺序。
+# 仅用于报告展示的因子顺序：知情交易因子（PIN / APIN / GPIN / DPIN / VPIN）在前，其余因子保持 FACTORS 中的相对顺序。
 # 注意不改 common.FACTORS 的顺序（第 2、3 步按其输出）；本脚本内凡按因子遍历/排序之处均使用 REPORT_ORDER。
 # adjpin 的显示名为 APIN、dpin_base 的显示名为 DPIN；adjpin_dt 为去趋势版（120 日、带曝光项），见 common.FACTOR_LABELS。
-KEY_FACTORS = ["pin", "adjpin", "adjpin_dt", "gpin", "dpin_base"]
+KEY_FACTORS = ["pin", "adjpin", "adjpin_dt", "gpin", "dpin_base", "vpin"]
 REPORT_ORDER = [f for f in KEY_FACTORS if f in FACTORS] + [f for f in FACTORS if f not in KEY_FACTORS]
 KEY_SET = set(KEY_FACTORS)
 KEY_LABELS = {FACTOR_LABELS[f] for f in KEY_FACTORS}
@@ -1062,11 +1062,15 @@ APIN = α[(1−δ)μb + δμs] / D，D = α[(1−δ)μb + δμs] + θ(Δb+Δs) +
 因子 gpin = αη / (1 + αη)，即知情成交期望占总成交期望的比例。窗口为过去 {GPIN_WINDOW} 个交易日（至少 {GPIN_MIN_OBS} 个有效日）；
 每天用完整初值集合（矩/网格初值 + B/N 分位数聚类初值 + 前日最优解），批量投影 BFGS 后 L-BFGS-B 精修。{see("gpin_diag")}</li>
 <li>DPIN：每天用过去 {DPIN_REG_WINDOW} 个交易日的 15 分钟 bar 滚动回归取 t 日未预期收益；因子为日度值的 {DPIN_SMOOTH} 日均值。</li>
+<li>VPIN：Easley, López de Prado &amp; O'Hara (2012)。用 1 分钟 bar，按批量成交量分类（BVC）把每根 bar 的成交量按 Φ(ΔP/σ) 拆成买量和卖量
+（ΔP 为相邻 bar 后复权收盘价之差，每天第一根含隔夜变动；σ 为过去 {VPIN_WINDOW} 个交易日全部 ΔP 的标准差）；
+桶大小 = 过去 {VPIN_WINDOW} 个交易日（不含当日，至少 {VPIN_MIN_OBS} 个有效日）日均成交量的 1/{VPIN_BUCKETS_PER_DAY}，桶跨日连续；
+VPIN = 最近 n = {VPIN_N_BUCKETS} 个桶的 |V<sup>S</sup> − V<sup>B</sup>| / V 的均值；日度值取截至 t 日收盘最后一个已完成桶的 VPIN（日末值），因子为日度值的 {VPIN_SMOOTH} 日均值。</li>
 <li>size 为 252 日平均总市值；Pearson IC 中取对数。分组单调性 = G1~G5 年化收益与组号的 Spearman 相关。</li>
 </ul></div>
 
 {h2("summary")}
-<p class="note"><span class="keymark">加粗</span>为本次作业关注的知情交易因子（PIN / APIN / GPIN / DPIN，APIN 含去趋势版），排在最前；其余为对照因子。</p>
+<p class="note"><span class="keymark">加粗</span>为本次作业关注的知情交易因子（PIN / APIN / GPIN / DPIN / VPIN，APIN 含去趋势版），排在最前；其余为对照因子。</p>
 {html_table(summary, sum_kinds, sign_cols=("IC均值", "RankIC均值", "多空年化收益", "多空Sharpe"), key_rows=KEY_LABELS)}
 <p class="note">ICIR(年化) = 日度 IC 均值 / 标准差 × √252；t 值 = 均值 / (标准差/√N)。多空 = G5 − G1（因子值最高组减最低组），
 负值表示因子方向为“低值组跑赢”。G1/G5/多空日均换手为单边权重换手的日均值；

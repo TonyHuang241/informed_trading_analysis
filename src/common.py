@@ -35,6 +35,7 @@ ANALYSIS_DIR = OUTPUT_DIR / "factor_analysis"          # step3 输出：每个�
 MARKET_DIR = Path(r"C:\Users\win11\projects\quant_research\a_share_market_data")
 DAILY_PRICE_FILE = MARKET_DIR / "stock_daily" / "daily_stock_data.parquet"
 EXRIGHTS_FILE = MARKET_DIR / "adj_factors" / "stock_exrights.csv"
+MINUTE_DIR = MARKET_DIR / "stock_minutes"              # 全市场 1 分钟 bar（VPIN 用）：<年>/<日>.parquet 或 <年>.zip
 
 # ----------------------------------------------------------------------------
 # 与 descriptive_stats.py 一致的数据约定
@@ -77,12 +78,21 @@ DPIN_CR_BARS = 10                        # DPIN_DISP：过去 10 个 bar 的累�
 DPIN_SMOOTH = 20                         # 最终因子 = 日度值的 20 日滚动均值
 DPIN_SMOOTH_MINP = 15                    # 20 日内至少 15 个有效日度值
 
-# 第 2~4 步评估的因子列表（11 个）。
+VPIN_DATA_START = "2023-06-01"           # VPIN：分钟数据读取起点（给 σ、日均成交量和桶留出预热期）
+VPIN_START = "2024-01-01"                # VPIN：因子文件只保存不早于该日期的值
+VPIN_BUCKETS_PER_DAY = 50                # 桶大小 V = 日均成交量 / 50
+VPIN_N_BUCKETS = 50                      # VPIN 取最近 n = 50 个已完成桶
+VPIN_WINDOW = 120                        # σ 与日均成交量：t 之前 120 个交易日（不含 t）
+VPIN_MIN_OBS = 100                       # 窗口内至少 100 个有效交易日
+VPIN_SMOOTH = 20                         # 最终因子 = 日末 VPIN 的 20 日滚动均值（与 DPIN 相同）
+VPIN_SMOOTH_MINP = 15                    # 20 日内至少 15 个有效日末值
+
+# 第 2~4 步评估的因子列表（12 个）。
 # 第 1 步照常生成 psos、psos_dt、dpin_disp、dpin_size 的因子文件，但它们不参与第 2~4 步。
 # 带曝光的 EKOP 结果（pin_dt）只保留在缓存 cache/pin_dt_w120/ 中，不生成因子文件、不参与评估。
 # adjpin 在报告中显示为 “APIN”、dpin_base 显示为 “DPIN”，但内部键名（因子文件名、缓存列名）不变。
 FACTORS = ["volatility", "size", "mom_1m", "mom_3m", "mom_12m", "volume_z",
-           "pin", "adjpin", "adjpin_dt", "gpin", "dpin_base"]
+           "pin", "adjpin", "adjpin_dt", "gpin", "dpin_base", "vpin"]
 FACTOR_LABELS = {
     "volatility": "波动率（252日）",
     "size": "规模（252日平均总市值）",
@@ -99,6 +109,7 @@ FACTOR_LABELS = {
     "dpin_base": "DPIN（20日均值）",
     "dpin_disp": "DPIN_DISP（20日均值）",
     "dpin_size": "DPIN_SIZE（20日均值）",
+    "vpin": "VPIN（50桶，20日均值）",
 }
 
 # 回测区间起点：固定为交易日历上不早于该日期的第一个交易日（2025-01-01 为假日，

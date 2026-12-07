@@ -4,12 +4,12 @@
 
 运行（项目根目录）：
     .venv\\Scripts\\python.exe src\\step1_build_factors.py [--workers N] [--force-pin] [--force-gpin] [--force-dpin]
-                                                          [--force-pin-dt] [--only-pin-dt]
-    （--only-pin-dt：只运行去趋势版 DY，不碰其他因子及其缓存）
+                                                          [--force-pin-dt] [--only-pin-dt] [--force-vpin] [--only-vpin]
+    （--only-pin-dt：只运行去趋势版 DY，不碰其他因子及其缓存；--only-vpin：只运行 VPIN，同样不碰其他因子及其缓存）
 
 输出（factors/ 下每个因子一个 parquet，长表 date, code, value）：
     volatility, size, mom_1m, mom_3m, mom_12m, volume_z, pin, adjpin, psos, adjpin_dt, psos_dt, gpin,
-    dpin_base, dpin_disp, dpin_size
+    dpin_base, dpin_disp, dpin_size, vpin
     （psos、psos_dt、dpin_disp、dpin_size 照常生成，但不参与第 2~4 步，见 common.FACTORS）
 中间结果（cache/ 下）：
     cache/pin_w120/<code>.parquet  每只股票逐日的 EKOP 参数与 PIN、DY 参数与 AdjPIN/PSOS、对数似然、
@@ -26,6 +26,8 @@
                                    旧的 60 日结果保留在 cache/gpin_w60/ 与 cache/gpin_params_w60.parquet）
     cache/gpin_params.parquet    全部股票的 GPIN 参数汇总（诊断用）
     cache/dpin_daily.parquet     DPIN 三个指标的**日度原始值**（未做 20 日平滑）
+    cache/vpin_minutes/<日>.npz  VPIN 用的分钟数据（按交易日提取的本组股票 close、vol，断点续算；见 vpin.py）
+    cache/vpin_daily.parquet     VPIN 日末值、当日完成桶数、σ、桶大小（全部可计算的股票-日）
     cache/universe.parquet       每日股票池
 
 时序原则：t 日的因子值只使用 t 日收盘时已知的信息。
@@ -36,6 +38,8 @@
     * GPIN：用截至 t 日（含）的过去 120 个交易日的 (B, S) 做极大似然估计，每天重估；
     * DPIN：t 日的未预期收益来自用截至 t 日（含）过去 60 个交易日的 bar 拟合的回归，
       只取 t 日 16 个 bar 的残差；不做全样本回归。
+    * VPIN：1 分钟 bar 做 BVC 分桶；σ 与桶大小只用 t 之前（不含 t）120 个交易日的数据，
+      t 日的日末值为截至 t 日 15:00 最后一个已完成桶的 VPIN，因子为截至 t 日（含）20 个交易日日末值的均值（见 vpin.py）。
 """
 from __future__ import annotations
 
@@ -60,6 +64,7 @@ from common import (  # noqa: E402
 from count_forecast import build_count_forecast, oos_stats  # noqa: E402
 from pin_mle import DY_FULL_EVERY, DY_N_DAILY_TOP, rolling_worker  # noqa: E402
 from gpin_mle import GP_BQN_MAX_ITER, GP_N_POLISH, gpin_rolling  # noqa: E402
+from vpin import build_vpin  # noqa: E402
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -543,6 +548,8 @@ def main() -> None:
     ap.add_argument("--force-pin-dt", action="store_true", help="忽略去趋势版 DY 缓存，全部重估")
     ap.add_argument("--only-pin-dt", action="store_true",
                     help="只运行去趋势版 DY（第一阶段 + 第二阶段，写 adjpin_dt / psos_dt），不做其他因子")
+    ap.add_argument("--force-vpin", action="store_true", help="忽略 VPIN 的分钟数据缓存，全部重读重算")
+    ap.add_argument("--only-vpin", action="store_true", help="只运行 VPIN（写 vpin），不做其他因子")
     ap.add_argument("--pin-codes", default="", help="测速用：只估计这些股票的 PIN（逗号分隔），不做其他步骤")
     ap.add_argument("--pin-dt-codes", default="",
                     help="测速用：只估计这些股票的去趋势版 DY（逗号分隔），不做其他步骤")
@@ -571,6 +578,10 @@ def main() -> None:
         build_pin_dt(pin, calendar, args.workers, args.force_pin_dt)
         log(f"第 1 步（仅去趋势版 DY）完成，总耗时 {time.time() - t_start:.0f}s")
         return
+    if args.only_vpin:
+        build_vpin(codes, args.workers, args.force_vpin)
+        log(f"第 1 步（仅 VPIN）完成，总耗时 {time.time() - t_start:.0f}s")
+        return
     pin[["date", "code"]].to_parquet(CACHE_DIR / "universe.parquet", index=False)
 
     build_price_factors(codes, calendar[0])
@@ -578,6 +589,7 @@ def main() -> None:
     build_pin_dt(pin, calendar, args.workers, args.force_pin_dt)
     build_gpin(pin, calendar, args.workers, args.force_gpin)
     build_dpin(calendar, args.workers, args.force_dpin)
+    build_vpin(codes, args.workers, args.force_vpin)
     log(f"第 1 步完成，总耗时 {time.time() - t_start:.0f}s")
 
 

@@ -3,26 +3,44 @@
 第 1 步：因子构造。
 
 运行（项目根目录）：
-    .venv\\Scripts\\python.exe src\\step1_build_factors.py [--workers N] [--force-pin] [--force-dpin]
+    .venv\\Scripts\\python.exe src\\step1_build_factors.py [--workers N] [--force-pin] [--force-gpin] [--force-dpin]
+                                                          [--force-pin-dt] [--only-pin-dt]
+    （--only-pin-dt：只运行去趋势版 DY，不碰其他因子及其缓存）
 
 输出（factors/ 下每个因子一个 parquet，长表 date, code, value）：
-    volatility, size, mom_1m, mom_3m, mom_12m, pin, dpin_base, dpin_disp, dpin_size
+    volatility, size, mom_1m, mom_3m, mom_12m, volume_z, pin, adjpin, psos, adjpin_dt, psos_dt, gpin,
+    dpin_base, dpin_disp, dpin_size
+    （psos、psos_dt、dpin_disp、dpin_size 照常生成，但不参与第 2~4 步，见 common.FACTORS）
 中间结果（cache/ 下）：
-    cache/pin/<code>.parquet     每只股票逐日的 EKOP 参数 α, δ, μ, εb, εs、PIN、对数似然等（断点续算缓存）
-    cache/pin_params.parquet     全部股票的 PIN 参数汇总（诊断用，不作为因子）
+    cache/pin_w120/<code>.parquet  每只股票逐日的 EKOP 参数与 PIN、DY 参数与 AdjPIN/PSOS、对数似然、
+                                   似然比、收敛与边界标记等（断点续算缓存；窗口长度见 common.PIN_WINDOW；
+                                   旧的 250 日结果保留在 cache/pin_w250/ 与 cache/pin_params_w250.parquet）
+    cache/pin_params.parquet     全部股票的 PIN / DY 参数汇总（诊断用）
+    cache/count_forecast.parquet、cache/count_forecast_coef.parquet
+                                 去趋势版第一阶段：每个股票-日的正常总笔数 m 与逐月系数（count_forecast.py）
+    cache/pin_dt_w120/<code>.parquet  去趋势版（带曝光项）EKOP 与 DY 的逐日估计，列与 pin_w120 相同
+                                   （其中 pin 列即 pin_dt，只留在缓存中）；窗口见 common.PIN_DT_WINDOW
+    cache/pin_dt_params.parquet  去趋势版全部股票的参数汇总（诊断用）
+    cache/gpin_w120/<code>.parquet  每只股票逐日的 GPIN 参数、gpin、CPIE、对数似然、收敛与边界标记、
+                                   实际与模型隐含 corr(B,S) 等（断点续算缓存；窗口长度见 common.GPIN_WINDOW；
+                                   旧的 60 日结果保留在 cache/gpin_w60/ 与 cache/gpin_params_w60.parquet）
+    cache/gpin_params.parquet    全部股票的 GPIN 参数汇总（诊断用）
     cache/dpin_daily.parquet     DPIN 三个指标的**日度原始值**（未做 20 日平滑）
     cache/universe.parquet       每日股票池
 
 时序原则：t 日的因子值只使用 t 日收盘时已知的信息。
-    * 行情类因子：窗口为截至 t 日（含）的过去 N 个交易日；
-    * PIN：用截至 t 日（含）的过去 60 个交易日的 (B, S) 做极大似然估计，每天重估；
+    * 行情类因子（含成交量 Z 值）：窗口为截至 t 日（含）的过去 N 个交易日；
+    * PIN / AdjPIN / PSOS：用截至 t 日（含）的过去 120 个交易日的 (B, S) 做极大似然估计，每天重估；
+    * adjpin_dt / psos_dt：正常总笔数 m 用 t 所在月份月初之前的数据估计的系数做样本外预测（只用 t−1 及以前的
+      自身数据与 t 日的他股笔数）；再用截至 t 日（含）的过去 120 个交易日的 (B, S, m) 做带曝光项的极大似然估计；
+    * GPIN：用截至 t 日（含）的过去 120 个交易日的 (B, S) 做极大似然估计，每天重估；
     * DPIN：t 日的未预期收益来自用截至 t 日（含）过去 60 个交易日的 bar 拟合的回归，
       只取 t 日 16 个 bar 的残差；不做全样本回归。
 """
 from __future__ import annotations
 
 import argparse
-import math
+import hashlib
 import os
 import sys
 import time
@@ -32,24 +50,22 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
-from scipy.special import gammaln
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     CACHE_DIR, DPIN_CR_BARS, DPIN_N_LAGS, DPIN_REG_MIN_OBS, DPIN_REG_WINDOW,
     DPIN_SMOOTH, DPIN_SMOOTH_MINP, FACTOR_DIR, MOM_MINP_RATIO, MOM_WINDOWS, N_BARS,
-    PIN_MIN_OBS, PIN_WINDOW, SIZE_MINP, SIZE_WINDOW, VOL_MINP, VOL_WINDOW,
-    load_daily_prices, load_dpin_data, load_pin_data, log, price_panels, save_factor,
+    GPIN_MIN_OBS, GPIN_WINDOW, PIN_DT_MIN_OBS, PIN_DT_WINDOW, PIN_MIN_OBS, PIN_WINDOW, SIZE_MINP, SIZE_WINDOW,
+    VOL_MINP, VOL_WINDOW, VOLZ_MINP, VOLZ_WINDOW, load_daily_prices, load_dpin_data, load_pin_data, log, price_panels, save_factor,
 )
+from count_forecast import build_count_forecast, oos_stats  # noqa: E402
+from pin_mle import DY_FULL_EVERY, DY_N_DAILY_TOP, rolling_worker  # noqa: E402
+from gpin_mle import GP_BQN_MAX_ITER, GP_N_POLISH, gpin_rolling  # noqa: E402
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-PIN_CACHE_VERSION = "v2"
-
 
 # ============================================================================
-# 一、行情类因子：波动率、规模、动量
+# 一、行情类因子：波动率、规模、动量、成交量 Z 值
 # ============================================================================
 def build_price_factors(codes, first_date: pd.Timestamp) -> None:
     log("行情类因子：读取日度行情 ...")
@@ -71,6 +87,14 @@ def build_price_factors(codes, first_date: pd.Timestamp) -> None:
     lr = np.log1p(ret)
     for name, n in MOM_WINDOWS.items():
         out[name] = np.expm1(lr.rolling(n, min_periods=int(np.ceil(n * MOM_MINP_RATIO))).sum())
+    # 4. 成交量时序 Z 值：V = volume / adj_factor（复权成交量，送转前后口径连续）；
+    #    有效日 = price_panels 的有效交易日（未停牌、收盘价 > 0）且成交量 > 0；
+    #    z_t = (V_t − 均值) / 样本标准差，均值与标准差取截至 t 日（含）最近 120 个交易日内的有效日，至少 100 个
+    vol = px.pivot(index="date", columns="code", values="volume").reindex_like(ret)
+    adj = px.pivot(index="date", columns="code", values="adj_factor").reindex_like(ret)
+    V = (vol / adj).where(pan["valid"] & (vol > 0) & (adj > 0))
+    roll = V.rolling(VOLZ_WINDOW, min_periods=VOLZ_MINP)
+    out["volume_z"] = (V - roll.mean()) / roll.std()
 
     for name, wide in out.items():
         wide = wide.loc[wide.index >= first_date]
@@ -79,310 +103,40 @@ def build_price_factors(codes, first_date: pd.Timestamp) -> None:
 
 
 # ============================================================================
-# 二、PIN：EKOP 模型滚动极大似然估计
+# 二、PIN / AdjPIN / PSOS：EKOP 与 Duarte–Young 模型滚动极大似然估计
 # ============================================================================
 #
-# 模型（Easley, Kiefer, O'Hara & Paperman 1996；εb ≠ εs 依 Easley, Hvidkjaer & O'Hara 2002）：
-#   以概率 1−α 无信息事件：B ~ Pois(εb), S ~ Pois(εs)
-#   以概率 α(1−δ) 利好：   B ~ Pois(εb+μ), S ~ Pois(εs)
-#   以概率 αδ    利空：    B ~ Pois(εb),   S ~ Pois(εs+μ)
-#   PIN = αμ / (αμ + εb + εs)
-#
-# 数值稳定的对数似然（与 Lin & Ke 2011 的思路一致，用 log-sum-exp）：
-#   记 base_t = −εb − εs + B_t ln εb + S_t ln εs（略去与参数无关的 −ln B_t! − ln S_t!）
-#   l0 = ln(1−α)     + base_t
-#   lg = ln(α(1−δ))  + base_t − μ + B_t [ln(εb+μ) − ln εb]
-#   lb = ln(αδ)      + base_t − μ + S_t [ln(εs+μ) − ln εs]
-#   ln L_t = logsumexp(l0, lg, lb)
-# 成交笔数在数千量级，直接算 Poisson 概率会上溢/下溢，取对数后全部在安全范围内。
-#
-# 优化（似然面高度多峰：笔数数千时每天的后验几乎非 0 即 1，不同的“日分类”对应不同局部极值，
-#   单一起点或热启动极易停在局部极值，并把局部极值逐日向后传递）：
-#   参数 q = (α, δ, μ/s, εb/s, εs/s)，s = 窗口内 (B+S)/2 的均值作尺度化；
-#   边界 α, δ ∈ [1e-8, 1−1e-8]，μ, εb, εs ≥ 1e-6·s；解析梯度。
-#   初值：Yan & Zhang (2012) 网格（α, δ, γ ∈ {0.1, …, 0.9}，可行者 ≤125 组），先向量化计算各网格点似然，
-#     **每天**都取似然最好的 N_GRID_TOP 组作冷启动初值，另加前一交易日最优解（热启动），全部分别优化。
-#   第一阶段：所有初值**同时**做带边界的投影 BFGS（拟牛顿 + 投影 Armijo 线搜索，与 L-BFGS-B 同在 q 空间），
-#     以 numpy 批量向量化计算，比逐个调用 scipy 快约 4 倍；抽样核对显示其找到的最优值与
-#     “scipy L-BFGS-B 从全部网格点出发”一致。
-#   第二阶段：对似然最好的 N_POLISH 个不同解用 scipy L-BFGS-B 精修并确认收敛，取似然最大者。
-#   保护机制：若结果未收敛，或 PIN 与前一交易日相差超过 PIN_JUMP_TOL，则用**全部**网格点重估一次，
-#     取似然更大者（缓存中 full_grid_refit 列标记是否触发）。
-#   目标函数中加回 −ln B! − ln S!（常数），使平均负对数似然为 O(10) 量级，收敛判据更合理；
-#   缓存中的 loglik 为完整对数似然。
+# 模型、似然、梯度、初值与优化器均在 pin_mle.py 中（EKOP 部分由原 step1 迁移，行为不变）。
+# 每只股票每个交易日 t：窗口为截至 t（含）的最近 PIN_WINDOW 个交易日（全局交易日历位置）内
+#   该股的有效观测，至少 PIN_MIN_OBS 个才估计；同一窗口先估 EKOP（得到 pin，同时作为 DY 的
+#   嵌套初值与似然比基准），再估 DY（得到 adjpin、psos）。
+# 样本中不存在 B = S = 0 的行（停牌日在 PIN 数据中整行缺失，自然不进入窗口）；
+#   B、S 中只有一个为 0 的 49 行均为一字涨跌停日，保留在样本中（详见 README）。
+# 结果按股票缓存在 cache/pin_w<窗口>/<code>.parquet，旁路 .sig 签名文件记录输入数据与参数，
+#   签名不一致或 --force-pin 时重估；旧的 60 日结果 cache/pin/、250 日结果 cache/pin_w250/ 不受影响。
 
-PIN_LB = np.array([1e-8, 1e-8, 1e-6, 1e-6, 1e-6])
-PIN_UB = np.array([1 - 1e-8, 1 - 1e-8, np.inf, np.inf, np.inf])
-_UB_FINITE = np.where(np.isinf(PIN_UB), 1e6, PIN_UB)
-_BOUNDS = list(zip(PIN_LB, [None if np.isinf(u) else u for u in PIN_UB]))
-_YZ = np.array([0.1, 0.3, 0.5, 0.7, 0.9])
-N_GRID_TOP = 25         # 每天冷启动的网格初值个数（按初始似然排序取前 25）
-N_GRID_TOP_COLD = None  # 若设为整数则覆盖 N_GRID_TOP（如 125 = 全部网格点；供核查脚本使用）
-N_POLISH = 2            # 第二阶段精修的候选解个数
-PIN_JUMP_TOL = 0.02     # 与前一日 PIN 相差超过该值则触发全网格重估
-BQN_MAX_ITER, BQN_PGTOL = 300, 1e-8
-LBFGS_OPTS = {"maxiter": 500, "ftol": 1e-13, "gtol": 1e-9}
-
-
-def _nll_scaled(q, B, S, sc, c=0.0):
-    """q = (α, δ, μ/sc, εb/sc, εs/sc)；返回平均负对数似然（+常数 c）与对 q 的梯度。
-
-    以无信息事件为基准改写：ln L_t = l0_t + ln(1 + e^{u_g,t} + e^{u_b,t})，
-      u_g = ln(α(1−δ)/(1−α)) − μ + B_t ln(1+μ/εb)，u_b = ln(αδ/(1−α)) − μ + S_t ln(1+μ/εs)，
-      Σ_t l0_t = n ln(1−α) − n(εb+εs) + ln εb ΣB + ln εs ΣS（只需标量运算）。
-    """
-    a, d = float(q[0]), float(q[1])
-    mu, eb, es = float(q[2]) * sc, float(q[3]) * sc, float(q[4]) * sc
-    n = B.shape[0]
-    sB, sS = B.sum(), S.sum()
-    ln1a = math.log1p(-a)
-    lrb, lrs = math.log1p(mu / eb), math.log1p(mu / es)
-    ug = (math.log(a) + math.log1p(-d) - ln1a - mu) + B * lrb
-    ub = (math.log(a) + math.log(d) - ln1a - mu) + S * lrs
-    m = np.maximum(np.maximum(ug, ub), 0.0)
-    e0, eg, ebb = np.exp(-m), np.exp(ug - m), np.exp(ub - m)
-    tot = e0 + eg + ebb
-    ll = (n * ln1a - n * (eb + es) + math.log(eb) * sB + math.log(es) * sS
-          + m.sum() + np.log(tot).sum())
-    wg, wb = eg / tot, ebb / tot                     # 利好 / 利空事件的后验概率
-    swg, swb = wg.sum(), wb.sum()
-    sw0 = n - swg - swb
-    swgB, swbS = wg @ B, wb @ S
-    g = np.array([
-        -sw0 / (1 - a) + (swg + swb) / a,
-        swb / d - swg / (1 - d),
-        (swgB / (eb + mu) - swg + swbS / (es + mu) - swb) * sc,
-        ((sB - swgB) / eb + swgB / (eb + mu) - n) * sc,
-        ((sS - swbS) / es + swbS / (es + mu) - n) * sc,
-    ])
-    return -ll / n + c, -g / n
-
-
-def _nll_grid(Q, B, S, sc):
-    """在多组参数 Q (K×5) 上向量化计算平均负对数似然（用于挑选初值）。"""
-    a, d = Q[:, 0:1], Q[:, 1:2]
-    mu, eb, es = Q[:, 2:3] * sc, Q[:, 3:4] * sc, Q[:, 4:5] * sc
-    lnb, lns = np.log(eb), np.log(es)
-    base = -eb - es + B * lnb + S * lns
-    l0 = np.log1p(-a) + base
-    lg = np.log(a * (1 - d)) + base - mu + B * (np.log(eb + mu) - lnb)
-    lb = np.log(a * d) + base - mu + S * (np.log(es + mu) - lns)
-    m = np.maximum(np.maximum(l0, lg), lb)
-    ll = m + np.log(np.exp(l0 - m) + np.exp(lg - m) + np.exp(lb - m))
-    return -ll.mean(axis=1)
-
-
-def _yz_grid(B, S, sc):
-    """Yan & Zhang (2012) 初值网格：给定 α, δ, γ，
-    εb = γ·E[B]，μ = (E[B] − εb) / (α(1−δ))，εs = E[S] − αδμ，要求 εs > 0。"""
-    EB, ES = B.mean(), S.mean()
-    rows = []
-    for a in _YZ:
-        for d in _YZ:
-            for g in _YZ:
-                eb = g * EB
-                mu = (EB - eb) / (a * (1 - d))
-                es = ES - a * d * mu
-                if es > 0 and mu > 0:
-                    rows.append((a, d, mu / sc, eb / sc, es / sc))
-    if not rows:   # 极端情形下的兜底初值
-        rows.append((0.5, 0.5, 0.5 * (EB + ES) / sc / 2, 0.75 * EB / sc, 0.75 * ES / sc))
-    return np.clip(np.array(rows), PIN_LB, _UB_FINITE)
-
-
-def _fg_batch(Q, B, S, sc, c):
-    """_nll_scaled 的批量版本：Q 为 K×5（尺度化参数），返回 (K,) 目标值与 K×5 梯度。"""
-    n = B.shape[0]
-    a, d = Q[:, 0], Q[:, 1]
-    mu, eb, es = Q[:, 2] * sc, Q[:, 3] * sc, Q[:, 4] * sc
-    sB, sS = B.sum(), S.sum()
-    ln1a = np.log1p(-a)
-    lrb, lrs = np.log1p(mu / eb), np.log1p(mu / es)
-    ug = (np.log(a) + np.log1p(-d) - ln1a - mu)[:, None] + B[None, :] * lrb[:, None]
-    ub = (np.log(a) + np.log(d) - ln1a - mu)[:, None] + S[None, :] * lrs[:, None]
-    m = np.maximum(np.maximum(ug, ub), 0.0)
-    e0, eg, ebb = np.exp(-m), np.exp(ug - m), np.exp(ub - m)
-    tot = e0 + eg + ebb
-    ll = (n * ln1a - n * (eb + es) + np.log(eb) * sB + np.log(es) * sS
-          + m.sum(axis=1) + np.log(tot).sum(axis=1))
-    wg, wb = eg / tot, ebb / tot
-    swg, swb = wg.sum(axis=1), wb.sum(axis=1)
-    sw0 = n - swg - swb
-    swgB, swbS = wg @ B, wb @ S
-    g = np.stack([
-        -sw0 / (1 - a) + (swg + swb) / a,
-        swb / d - swg / (1 - d),
-        (swgB / (eb + mu) - swg + swbS / (es + mu) - swb) * sc,
-        ((sB - swgB) / eb + swgB / (eb + mu) - n) * sc,
-        ((sS - swbS) / es + swbS / (es + mu) - n) * sc,
-    ], axis=1)
-    return -ll / n + c, -g / n
-
-
-def _proj_grad(Q, G):
-    """投影梯度：处于边界且梯度指向可行域外的分量置 0；同时返回这些“固定”分量的掩码。"""
-    fixed = ((Q <= PIN_LB * (1 + 1e-9)) & (G > 0)) | ((Q >= _UB_FINITE - 1e-12) & (G < 0))
-    return np.where(fixed, 0.0, G), fixed
-
-
-def _bqn_batch(Q0, B, S, sc, c):
-    """K 组初值同时做带边界的投影 BFGS（逆 Hessian 近似 + 投影回溯 Armijo 线搜索）。
-
-    首步沿负投影梯度、步长使位移为单位长度（与 L-BFGS-B 的首步一致）；首次更新前按
-    sᵀy / yᵀy 缩放初始逆 Hessian（Nocedal & Wright 式 6.20）。返回各初值的终点与目标值。
-    """
-    Q = np.clip(np.array(Q0, dtype=float), PIN_LB, _UB_FINITE)
-    K = len(Q)
-    F, G = _fg_batch(Q, B, S, sc, c)
-    Hinv = np.repeat(np.eye(5)[None], K, axis=0)
-    eye = np.eye(5)[None]
-    active = np.ones(K, bool)
-    first = np.ones(K, bool)
-    stall = np.zeros(K, int)
-    for _ in range(BQN_MAX_ITER):
-        idx = np.flatnonzero(active)
-        if idx.size == 0:
-            break
-        pg, fixed = _proj_grad(Q[idx], G[idx])
-        conv = np.abs(pg).max(axis=1) < BQN_PGTOL
-        active[idx[conv]] = False
-        idx, pg, fixed = idx[~conv], pg[~conv], fixed[~conv]
-        if idx.size == 0:
-            break
-        q, f, g, H = Q[idx], F[idx], G[idx], Hinv[idx]
-        free = ~fixed
-        p = -np.einsum("kij,kj->ki", H * free[:, :, None] * free[:, None, :], pg)
-        bad = np.einsum("ki,ki->k", p, pg) >= 0          # 非下降方向：重置为最速下降
-        if bad.any():
-            p[bad] = -pg[bad]
-            H[bad] = np.eye(5)
-        t = np.ones(len(idx))
-        fi = first[idx]
-        t[fi] = 1.0 / np.maximum(np.linalg.norm(p[fi], axis=1), 1e-12)
-        done = np.zeros(len(idx), bool)
-        qn, fn, gn = q.copy(), f.copy(), g.copy()
-        for _ls in range(40):                              # 投影回溯线搜索
-            todo = np.flatnonzero(~done)
-            if todo.size == 0:
-                break
-            trial = np.clip(q[todo] + t[todo, None] * p[todo], PIN_LB, _UB_FINITE)
-            ft, gt = _fg_batch(trial, B, S, sc, c)
-            dec = np.einsum("ki,ki->k", g[todo], trial - q[todo])
-            okk = np.isfinite(ft) & (ft <= f[todo] + 1e-4 * dec)
-            sel = todo[okk]
-            qn[sel], fn[sel], gn[sel] = trial[okk], ft[okk], gt[okk]
-            done[sel] = True
-            t[todo[~okk]] *= 0.5
-        s, y = qn - q, gn - g
-        sy = np.einsum("ki,ki->k", s, y)
-        upd = done & (sy > 1e-14)
-        if upd.any():
-            Hu, su, yu, syu = H[upd], s[upd], y[upd], sy[upd]
-            f1 = first[idx][upd]
-            if f1.any():
-                gam = syu[f1] / np.einsum("ki,ki->k", yu[f1], yu[f1])
-                Hu[f1] = eye * gam[:, None, None]
-            rho = 1.0 / syu
-            V = eye - rho[:, None, None] * su[:, :, None] * yu[:, None, :]
-            Hu = np.einsum("kij,kjl,kml->kim", V, Hu, V) + rho[:, None, None] * su[:, :, None] * su[:, None, :]
-            H[upd] = Hu
-        rel = (f - fn) / np.maximum(np.maximum(np.abs(f), np.abs(fn)), 1.0)
-        stall[idx] = np.where(rel < 1e-14, stall[idx] + 1, 0)
-        Q[idx], F[idx], G[idx], Hinv[idx] = qn, fn, gn, H
-        first[idx[done]] = False
-        active[idx[~done]] = False                         # 线搜索失败：停止该初值
-        active[idx[stall[idx] >= 3]] = False               # 连续 3 步无下降：停止
-    return Q, F
-
-
-def estimate_pin_window(B, S, warm=None, full_grid=False, extra=None):
-    """对一个窗口做多起点 MLE。
-
-    返回 (参数原始尺度 [α,δ,μ,εb,εs], 平均负对数似然（与 _nll_scaled 默认口径一致，不含常数）,
-          是否收敛, 尺度化最优解 q)。
-    full_grid=True 时用全部网格点作初值；extra 为额外初值列表（尺度化 q）。
-    """
-    sc = max((B.mean() + S.mean()) / 2.0, 1.0)
-    c = float(np.mean(gammaln(B + 1) + gammaln(S + 1)))
-    grid = _yz_grid(B, S, sc)
-    f_grid = _nll_grid(grid, B[None, :], S[None, :], sc)
-    k = len(grid) if full_grid else (N_GRID_TOP_COLD or N_GRID_TOP)
-    starts = [grid[i] for i in np.argsort(f_grid)[:k]]
-    starts += ([warm] if warm is not None else []) + list(extra or [])
-    # 第一阶段：全部初值批量投影 BFGS
-    Qend, Fend = _bqn_batch(np.array(starts), B, S, sc, c)
-    # 第二阶段：取最好的 N_POLISH 个不同解，scipy L-BFGS-B 精修
-    cand, seen = [], []
-    for i in np.argsort(np.where(np.isfinite(Fend), Fend, np.inf)):
-        if not np.isfinite(Fend[i]) or any(abs(Fend[i] - f) < 1e-10 for f in seen):
-            continue
-        cand.append(Qend[i])
-        seen.append(Fend[i])
-        if len(cand) >= N_POLISH:
-            break
-    best = None
-    for x0 in cand:
-        res = minimize(_nll_scaled, np.clip(x0, PIN_LB, _UB_FINITE), args=(B, S, sc, c), jac=True,
-                       method="L-BFGS-B", bounds=_BOUNDS, options=LBFGS_OPTS)
-        if np.isfinite(res.fun) and (best is None or res.fun < best.fun):
-            best = res
-    q = best.x
-    # 收敛判据：L-BFGS-B 报告收敛，或投影梯度足够小。起点已在最优点时 L-BFGS-B 的线搜索会因
-    # 浮点精度报 ABNORMAL；笔数数千时似然曲率很大（∂²/∂q² ~ 10³），梯度的数值噪声底约 1e-5，
-    # 投影梯度 < 1e-3 对应的似然损失 < 1e-9，可视为已收敛。
-    gq = best.jac
-    pg = np.where(((q <= PIN_LB * (1 + 1e-6)) & (gq > 0)) | ((q >= _UB_FINITE - 1e-9) & (gq < 0)), 0.0, gq)
-    ok = bool(best.success) or float(np.abs(pg).max()) < 1e-3
-    params = np.array([q[0], q[1], q[2] * sc, q[3] * sc, q[4] * sc])
-    return params, best.fun - c, ok, q
-
-
-def _pin_of(params) -> float:
-    a, d, mu, eb, es = params
-    return a * mu / (a * mu + eb + es)
+PIN_CACHE_VERSION = "v3dy"
 
 
 def pin_worker(code: str, pos: np.ndarray, B: np.ndarray, S: np.ndarray, dates: np.ndarray):
-    """单只股票逐日滚动估计。pos 为该股各观测在全局交易日历中的序号（升序）。"""
-    out = []
-    warm, prev_pin = None, None
-    Bf, Sf = B.astype(float), S.astype(float)
-    for i in range(len(pos)):
-        lo = pos[i] - PIN_WINDOW + 1                     # 窗口：[t−59, t]（含 t）
-        j0 = np.searchsorted(pos, lo, side="left")
-        n = i + 1 - j0
-        if n < PIN_MIN_OBS:
-            continue
-        b, s = Bf[j0:i + 1], Sf[j0:i + 1]
-        params, fval, ok, q = estimate_pin_window(b, s, warm)
-        pin = _pin_of(params)
-        refit = (not ok) or (prev_pin is not None and abs(pin - prev_pin) > PIN_JUMP_TOL)
-        if refit:
-            # 保护机制：用全部网格点重估（当前解作为额外初值），取似然更大者
-            p2, f2, ok2, q2 = estimate_pin_window(b, s, warm, full_grid=True, extra=[q])
-            if f2 < fval:
-                params, fval, ok, q = p2, f2, ok2, q2
-            else:
-                ok = ok or ok2
-            pin = _pin_of(params)
-        warm, prev_pin = q, pin
-        c = float(np.mean(gammaln(b + 1) + gammaln(s + 1)))
-        a, d, mu, eb, es = params
-        out.append((dates[i], a, d, mu, eb, es, pin, -(fval + c) * n, n, ok, refit))
-    df = pd.DataFrame(out, columns=["date", "alpha", "delta", "mu", "eps_b", "eps_s",
-                                    "pin", "loglik", "n_obs", "converged", "full_grid_refit"])
-    df.insert(1, "code", code)
-    return code, df
+    """单只股票逐日滚动估计 EKOP + DY（见 pin_mle.rolling_worker）；同时返回耗时（秒）。"""
+    t0 = time.time()
+    code, df = rolling_worker(code, pos, B, S, dates, PIN_WINDOW, PIN_MIN_OBS)
+    return code, df, time.time() - t0
 
 
-def build_pin(pin_data: pd.DataFrame, calendar: pd.DatetimeIndex, workers: int, force: bool) -> None:
-    cache = CACHE_DIR / "pin"
+def build_pin(pin_data: pd.DataFrame, calendar: pd.DatetimeIndex, workers: int, force: bool,
+              only_codes: list[str] | None = None) -> None:
+    """only_codes 非空时只估计这些股票（测速用）：写入缓存、打印单股耗时，不汇总、不写因子。"""
+    cache = CACHE_DIR / f"pin_w{PIN_WINDOW}"
     cache.mkdir(parents=True, exist_ok=True)
     cal_pos = pd.Series(np.arange(len(calendar)), index=calendar)
     tasks, results = [], []
     for code, g in pin_data.groupby("code", sort=True):
+        if only_codes and code not in only_codes:
+            continue
         g = g.sort_values("date")
-        sig = (f"{PIN_CACHE_VERSION}_{PIN_WINDOW}_{PIN_MIN_OBS}_{len(g)}_"
+        sig = (f"{PIN_CACHE_VERSION}_{PIN_WINDOW}_{PIN_MIN_OBS}_{DY_FULL_EVERY}_{DY_N_DAILY_TOP}_{len(g)}_"
                f"{g['date'].iloc[-1]:%Y%m%d}_{int(g['B'].sum())}_{int(g['S'].sum())}")
         f = cache / f"{code}.parquet"
         fsig = f.with_suffix(".sig")      # 旁路签名文件：输入数据或参数变化时自动重估
@@ -391,28 +145,225 @@ def build_pin(pin_data: pd.DataFrame, calendar: pd.DatetimeIndex, workers: int, 
             continue
         tasks.append((code, cal_pos.loc[g["date"]].to_numpy(), g["B"].to_numpy(),
                       g["S"].to_numpy(), g["date"].to_numpy(), sig, f))
-    log(f"PIN：{len(results)} 只股票命中缓存，{len(tasks)} 只待估计（进程数 {workers}）")
+    log(f"PIN（窗口 {PIN_WINDOW} 日）：{len(results)} 只股票命中缓存，{len(tasks)} 只待估计（进程数 {workers}）")
     t0 = time.time()
+    timing = []
     if tasks:
+        # 观测多的股票先提交，减少尾部等待
+        tasks.sort(key=lambda x: -len(x[1]))
         with ProcessPoolExecutor(max_workers=workers) as ex:
             futs = {ex.submit(pin_worker, c, p, b, s, d): (sig, f)
                     for c, p, b, s, d, sig, f in tasks}
             for k, fu in enumerate(as_completed(futs), 1):
                 sig, f = futs[fu]
-                code, df = fu.result()
+                code, df, sec = fu.result()
                 df.to_parquet(f, index=False)
                 f.with_suffix(".sig").write_text(sig)
                 results.append(df)
-                if k % 25 == 0 or k == len(tasks):
+                timing.append((code, len(df), sec))
+                if only_codes:
+                    log(f"  {code}：{len(df)} 个股票-日，耗时 {sec:.1f}s（{sec / max(len(df), 1):.3f}s/日），"
+                        f"DY 完整重估 {df['dy_full'].mean():.1%}、保护触发 {df['dy_guard'].mean():.1%}、"
+                        f"EKOP 全网格重估 {df['full_grid_refit'].mean():.1%}")
+                elif k % 10 == 0 or k == len(tasks):
                     log(f"  PIN 估计进度 {k}/{len(tasks)}（{time.time() - t0:.0f}s）")
-    allp = pd.concat(results, ignore_index=True).sort_values(["date", "code"])
+    if only_codes:
+        if timing:
+            n_days = sum(t[1] for t in timing)
+            sec = sum(t[2] for t in timing)
+            log(f"  测速合计：{n_days} 个股票-日，单核 {sec:.0f}s，平均 {sec / n_days:.3f}s/股票-日")
+        return
+    allp = pd.concat([r for r in results if len(r)], ignore_index=True).sort_values(["date", "code"])
     allp.to_parquet(CACHE_DIR / "pin_params.parquet", index=False)
-    wide = allp.pivot(index="date", columns="code", values="pin")
-    p = save_factor("pin", wide)
-    log(f"  已保存 {p.name}：{len(allp):,} 个股票-日；未收敛比例 {1 - allp['converged'].mean():.2%}；"
-        f"触发全网格重估比例 {allp['full_grid_refit'].mean():.2%}；"
-        f"PIN 中位数 {allp['pin'].median():.3f}，P5–P95 {allp['pin'].quantile(.05):.3f}–"
-        f"{allp['pin'].quantile(.95):.3f}")
+    for name in ["pin", "adjpin", "psos"]:
+        wide = allp.pivot(index="date", columns="code", values=name)
+        p = save_factor(name, wide)
+        log(f"  已保存 {p.name}：中位数 {allp[name].median():.3f}，P5–P95 {allp[name].quantile(.05):.3f}–"
+            f"{allp[name].quantile(.95):.3f}")
+    log(f"  共 {len(allp):,} 个股票-日；EKOP 未收敛 {1 - allp['converged'].mean():.2%}、全网格重估 "
+        f"{allp['full_grid_refit'].mean():.2%}；DY 未收敛 {1 - allp['dy_converged'].mean():.2%}、"
+        f"完整初值重估 {allp['dy_full'].mean():.2%}（其中保护机制触发 {allp['dy_guard'].mean():.2%}）；"
+        f"DY 贴边界 {(allp['dy_bound'] != '').mean():.2%}；"
+        f"似然比 2(ℓ_DY−ℓ_EKOP) 中位数 {allp['lr_stat'].median():.1f}，"
+        f"ℓ_DY ≥ ℓ_EKOP − 1e-4 的比例 {(allp['lr_stat'] >= -2e-4).mean():.4%}")
+
+
+# ============================================================================
+# 二·二、去趋势版 DY：adjpin_dt / psos_dt（docs/成交笔数去趋势流程.md）
+# ============================================================================
+#
+# 第一阶段（count_forecast.py）：逐月扩展窗口的混合 OLS，样本外预测每个股票-日的正常总笔数 m，
+#   缓存到 cache/count_forecast.parquet（逐月系数 cache/count_forecast_coef.parquet），每次运行都重算（几秒）。
+# 第二阶段：每只股票每个交易日 t，窗口为截至 t（含）的最近 PIN_DT_WINDOW 个交易日（全局交易日历位置）内
+#   同时有 B、S 和 m 的日子，至少 PIN_DT_MIN_OBS 个才估计；曝光 x = m / 窗口内 m 的均值。
+#   同一窗口先估带曝光的 EKOP（pin_dt，只留在缓存，同时作为 DY 的嵌套初值与似然比基准），
+#   再估带曝光的 DY（adjpin_dt、psos_dt，公式与非去趋势版相同）。初值、保护机制与非去趋势版相同（pin_mle.rolling_worker）。
+# 结果按股票缓存在 cache/pin_dt_w<窗口>/<code>.parquet，旁路 .sig 签名包含输入 B、S、m 与估计参数，
+#   签名不一致或 --force-pin-dt 时重估；与非去趋势版的缓存 cache/pin_w<窗口>/、PIN_CACHE_VERSION 完全独立。
+
+PIN_DT_CACHE_VERSION = "dt1"
+
+
+def pin_dt_worker(code: str, pos: np.ndarray, B: np.ndarray, S: np.ndarray, M: np.ndarray, dates: np.ndarray):
+    """单只股票逐日滚动估计带曝光的 EKOP + DY（见 pin_mle.rolling_worker 的 m 参数）；同时返回耗时（秒）。"""
+    t0 = time.time()
+    code, df = rolling_worker(code, pos, B, S, dates, PIN_DT_WINDOW, PIN_DT_MIN_OBS, m=M)
+    return code, df, time.time() - t0
+
+
+def build_pin_dt(pin_data: pd.DataFrame, calendar: pd.DatetimeIndex, workers: int, force: bool,
+                 only_codes: list[str] | None = None) -> None:
+    """only_codes 非空时只估计这些股票（测速用）：写入缓存、打印单股耗时，不汇总、不写因子。"""
+    log("去趋势版 DY 第一阶段：预测正常总笔数 m ...")
+    panel, coef = build_count_forecast(pin_data, calendar)
+    st = oos_stats(panel)
+    first = coef.loc[coef["predicted"], "t_M"].min()
+    log(f"  已写入 cache/count_forecast.parquet 与 count_forecast_coef.parquet：{int(panel['m'].notna().sum()):,} 个"
+        f"股票-日有 m（{first:%Y-%m-%d} 起逐月重估 {int(coef['predicted'].sum())} 次），样本外 R² {st['r2']:.4f}，"
+        f"残差标准差 {st['resid_sd']:.4f}")
+    mm = panel[["date", "code", "m"]]
+    data = pin_data[["date", "code", "B", "S"]].merge(mm, on=["date", "code"], how="left")
+
+    cache = CACHE_DIR / f"pin_dt_w{PIN_DT_WINDOW}"
+    cache.mkdir(parents=True, exist_ok=True)
+    cal_pos = pd.Series(np.arange(len(calendar)), index=calendar)
+    tasks, results = [], []
+    for code, g in data.groupby("code", sort=True):
+        if only_codes and code not in only_codes:
+            continue
+        g = g.sort_values("date")
+        M = g["m"].to_numpy(float)
+        m_hash = hashlib.md5(np.nan_to_num(np.round(M, 6), nan=-1.0).tobytes()).hexdigest()[:12]
+        sig = (f"{PIN_DT_CACHE_VERSION}_{PIN_DT_WINDOW}_{PIN_DT_MIN_OBS}_{DY_FULL_EVERY}_{DY_N_DAILY_TOP}_{len(g)}_"
+               f"{g['date'].iloc[-1]:%Y%m%d}_{int(g['B'].sum())}_{int(g['S'].sum())}_{int(np.isfinite(M).sum())}_{m_hash}")
+        f = cache / f"{code}.parquet"
+        fsig = f.with_suffix(".sig")
+        if not force and f.exists() and fsig.exists() and fsig.read_text() == sig:
+            results.append(pd.read_parquet(f))
+            continue
+        tasks.append((code, cal_pos.loc[g["date"]].to_numpy(), g["B"].to_numpy(), g["S"].to_numpy(), M,
+                      g["date"].to_numpy(), sig, f))
+    log(f"去趋势版 DY（窗口 {PIN_DT_WINDOW} 日，至少 {PIN_DT_MIN_OBS} 天）：{len(results)} 只股票命中缓存，"
+        f"{len(tasks)} 只待估计（进程数 {workers}）")
+    t0 = time.time()
+    timing = []
+    if tasks:
+        tasks.sort(key=lambda x: -len(x[1]))
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(pin_dt_worker, c, p, b, s, m, d): (sig, f)
+                    for c, p, b, s, m, d, sig, f in tasks}
+            for k, fu in enumerate(as_completed(futs), 1):
+                sig, f = futs[fu]
+                code, df, sec = fu.result()
+                df.to_parquet(f, index=False)
+                f.with_suffix(".sig").write_text(sig)
+                results.append(df)
+                timing.append((code, len(df), sec))
+                if only_codes:
+                    log(f"  {code}：{len(df)} 个股票-日，耗时 {sec:.1f}s（{sec / max(len(df), 1):.3f}s/日），"
+                        f"DY 完整重估 {df['dy_full'].mean():.1%}、保护触发 {df['dy_guard'].mean():.1%}、"
+                        f"EKOP 全网格重估 {df['full_grid_refit'].mean():.1%}")
+                elif k % 10 == 0 or k == len(tasks):
+                    log(f"  去趋势版 DY 估计进度 {k}/{len(tasks)}（{time.time() - t0:.0f}s）")
+    if timing:
+        n_days = sum(t[1] for t in timing)
+        sec = sum(t[2] for t in timing)
+        log(f"  去趋势版 DY 本次估计：{len(timing)} 只股票、{n_days:,} 个股票-日，墙钟 {time.time() - t0:.0f}s，"
+            f"单核合计 {sec:.0f}s（平均 {sec / max(n_days, 1):.3f}s/股票-日）")
+    if only_codes:
+        return
+    allp = pd.concat([r for r in results if len(r)], ignore_index=True).sort_values(["date", "code"])
+    allp.to_parquet(CACHE_DIR / "pin_dt_params.parquet", index=False)
+    for col, name in [("adjpin", "adjpin_dt"), ("psos", "psos_dt")]:   # pin_dt 只留在缓存中
+        wide = allp.pivot(index="date", columns="code", values=col)
+        p = save_factor(name, wide)
+        log(f"  已保存 {p.name}：中位数 {allp[col].median():.3f}，P5–P95 {allp[col].quantile(.05):.3f}–"
+            f"{allp[col].quantile(.95):.3f}")
+    log(f"  共 {len(allp):,} 个股票-日；EKOP 未收敛 {1 - allp['converged'].mean():.2%}、全网格重估 "
+        f"{allp['full_grid_refit'].mean():.2%}；DY 未收敛 {1 - allp['dy_converged'].mean():.2%}、"
+        f"完整初值重估 {allp['dy_full'].mean():.2%}（其中保护机制触发 {allp['dy_guard'].mean():.2%}）；"
+        f"DY 贴边界 {(allp['dy_bound'] != '').mean():.2%}；"
+        f"似然比 2(ℓ_DY−ℓ_EKOP) 中位数 {allp['lr_stat'].median():.1f}，"
+        f"ℓ_DY ≥ ℓ_EKOP − 1e-4 的比例 {(allp['lr_stat'] >= -2e-4).mean():.4%}")
+
+
+# ============================================================================
+# 二·五、GPIN：Duarte, Hu & Young (2020) 模型滚动极大似然估计
+# ============================================================================
+#
+# 模型、似然、梯度、初值与估计流程在 gpin_mle.py 中（优化器复用 pin_mle 的 bqn_batch / _polish / _converged）。
+# 每只股票每个交易日 t：窗口为截至 t（含）的最近 GPIN_WINDOW 个交易日（全局交易日历位置）内该股的有效观测，
+#   至少 GPIN_MIN_OBS 个才估计（窗口定义与长度均与 PIN 相同，120 日）；B 或 S 为 0 的一字涨跌停日保留。
+#   每天都用完整初值集合（网格 + 聚类 + 前一交易日最优解）。
+# 结果按股票缓存在 cache/gpin_w<窗口>/<code>.parquet，旁路 .sig 签名记录输入数据与估计参数，
+#   签名不一致或 --force-gpin 时重估；与 PIN 缓存（cache/pin_w<窗口>/、PIN_CACHE_VERSION）完全独立。
+
+GPIN_CACHE_VERSION = "g2"
+
+
+def gpin_worker(code: str, pos: np.ndarray, B: np.ndarray, S: np.ndarray, dates: np.ndarray):
+    """单只股票逐日滚动估计 GPIN（见 gpin_mle.gpin_rolling）；同时返回耗时（秒）。"""
+    t0 = time.time()
+    code, df = gpin_rolling(code, pos, B, S, dates, GPIN_WINDOW, GPIN_MIN_OBS)
+    return code, df, time.time() - t0
+
+
+def build_gpin(pin_data: pd.DataFrame, calendar: pd.DatetimeIndex, workers: int, force: bool,
+               only_codes: list[str] | None = None) -> None:
+    """only_codes 非空时只估计这些股票（测速用）：写入缓存、打印单股耗时，不汇总、不写因子。"""
+    cache = CACHE_DIR / f"gpin_w{GPIN_WINDOW}"
+    cache.mkdir(parents=True, exist_ok=True)
+    cal_pos = pd.Series(np.arange(len(calendar)), index=calendar)
+    tasks, results = [], []
+    for code, g in pin_data.groupby("code", sort=True):
+        if only_codes and code not in only_codes:
+            continue
+        g = g.sort_values("date")
+        sig = (f"{GPIN_CACHE_VERSION}_{GPIN_WINDOW}_{GPIN_MIN_OBS}_{GP_BQN_MAX_ITER}_{GP_N_POLISH}_{len(g)}_"
+               f"{g['date'].iloc[-1]:%Y%m%d}_{int(g['B'].sum())}_{int(g['S'].sum())}")
+        f = cache / f"{code}.parquet"
+        fsig = f.with_suffix(".sig")
+        if not force and f.exists() and fsig.exists() and fsig.read_text() == sig:
+            results.append(pd.read_parquet(f))
+            continue
+        tasks.append((code, cal_pos.loc[g["date"]].to_numpy(), g["B"].to_numpy(),
+                      g["S"].to_numpy(), g["date"].to_numpy(), sig, f))
+    log(f"GPIN（窗口 {GPIN_WINDOW} 日）：{len(results)} 只股票命中缓存，{len(tasks)} 只待估计（进程数 {workers}）")
+    t0 = time.time()
+    timing = []
+    if tasks:
+        tasks.sort(key=lambda x: -len(x[1]))
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(gpin_worker, c, p, b, s, d): (sig, f)
+                    for c, p, b, s, d, sig, f in tasks}
+            for k, fu in enumerate(as_completed(futs), 1):
+                sig, f = futs[fu]
+                code, df, sec = fu.result()
+                df.to_parquet(f, index=False)
+                f.with_suffix(".sig").write_text(sig)
+                results.append(df)
+                timing.append((code, len(df), sec))
+                if only_codes:
+                    log(f"  {code}：{len(df)} 个股票-日，耗时 {sec:.1f}s（{sec / max(len(df), 1):.3f}s/日），"
+                        f"未收敛 {1 - df['converged'].mean():.1%}，贴边界 {(df['bound'] != '').mean():.1%}")
+                elif k % 20 == 0 or k == len(tasks):
+                    log(f"  GPIN 估计进度 {k}/{len(tasks)}（{time.time() - t0:.0f}s）")
+    if timing:
+        n_days = sum(t[1] for t in timing)
+        sec = sum(t[2] for t in timing)
+        log(f"  GPIN 本次估计：{len(timing)} 只股票、{n_days:,} 个股票-日，墙钟 {time.time() - t0:.0f}s，"
+            f"单核合计 {sec:.0f}s（平均 {sec / max(n_days, 1):.3f}s/股票-日）")
+    if only_codes:
+        return
+    allg = pd.concat([r for r in results if len(r)], ignore_index=True).sort_values(["date", "code"])
+    allg.to_parquet(CACHE_DIR / "gpin_params.parquet", index=False)
+    wide = allg.pivot(index="date", columns="code", values="gpin")
+    p = save_factor("gpin", wide)
+    log(f"  已保存 {p.name}：中位数 {allg['gpin'].median():.4f}，P5–P95 {allg['gpin'].quantile(.05):.4f}–"
+        f"{allg['gpin'].quantile(.95):.4f}")
+    log(f"  共 {len(allg):,} 个股票-日；GPIN 未收敛 {1 - allg['converged'].mean():.2%}、"
+        f"贴边界 {(allg['bound'] != '').mean():.2%}；当日 CPIE 落在 [0.01, 0.99] 内的比例 "
+        f"{allg['cpie'].between(0.01, 0.99).mean():.2%}")
 
 
 # ============================================================================
@@ -587,7 +538,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="第 1 步：因子构造")
     ap.add_argument("--workers", type=int, default=max(1, min(60, (os.cpu_count() or 2) - 2)))
     ap.add_argument("--force-pin", action="store_true", help="忽略 PIN 缓存，全部重估")
+    ap.add_argument("--force-gpin", action="store_true", help="忽略 GPIN 缓存，全部重估")
     ap.add_argument("--force-dpin", action="store_true", help="忽略 DPIN 日度缓存，全部重算")
+    ap.add_argument("--force-pin-dt", action="store_true", help="忽略去趋势版 DY 缓存，全部重估")
+    ap.add_argument("--only-pin-dt", action="store_true",
+                    help="只运行去趋势版 DY（第一阶段 + 第二阶段，写 adjpin_dt / psos_dt），不做其他因子")
+    ap.add_argument("--pin-codes", default="", help="测速用：只估计这些股票的 PIN（逗号分隔），不做其他步骤")
+    ap.add_argument("--pin-dt-codes", default="",
+                    help="测速用：只估计这些股票的去趋势版 DY（逗号分隔），不做其他步骤")
+    ap.add_argument("--gpin-codes", default="", help="测速用：只估计这些股票的 GPIN（逗号分隔），不做其他步骤")
     args = ap.parse_args()
     t_start = time.time()
     FACTOR_DIR.mkdir(parents=True, exist_ok=True)
@@ -599,10 +558,25 @@ def main() -> None:
     codes = sorted(pin["code"].unique())
     log(f"  {len(pin):,} 行，{len(codes)} 只股票，{len(calendar)} 个交易日 "
         f"({calendar[0]:%Y-%m-%d} ~ {calendar[-1]:%Y-%m-%d})")
+    if args.pin_codes:
+        build_pin(pin, calendar, args.workers, args.force_pin, only_codes=args.pin_codes.split(","))
+        return
+    if args.gpin_codes:
+        build_gpin(pin, calendar, args.workers, args.force_gpin, only_codes=args.gpin_codes.split(","))
+        return
+    if args.pin_dt_codes:
+        build_pin_dt(pin, calendar, args.workers, args.force_pin_dt, only_codes=args.pin_dt_codes.split(","))
+        return
+    if args.only_pin_dt:
+        build_pin_dt(pin, calendar, args.workers, args.force_pin_dt)
+        log(f"第 1 步（仅去趋势版 DY）完成，总耗时 {time.time() - t_start:.0f}s")
+        return
     pin[["date", "code"]].to_parquet(CACHE_DIR / "universe.parquet", index=False)
 
     build_price_factors(codes, calendar[0])
     build_pin(pin, calendar, args.workers, args.force_pin)
+    build_pin_dt(pin, calendar, args.workers, args.force_pin_dt)
+    build_gpin(pin, calendar, args.workers, args.force_gpin)
     build_dpin(calendar, args.workers, args.force_dpin)
     log(f"第 1 步完成，总耗时 {time.time() - t_start:.0f}s")
 

@@ -55,9 +55,20 @@ VOL_WINDOW, VOL_MINP = 252, 120          # 波动率：过去 252 日日收益�
 SIZE_WINDOW, SIZE_MINP = 252, 120        # 规模：过去 252 日总市值均值
 MOM_WINDOWS = {"mom_1m": 21, "mom_3m": 63, "mom_12m": 252}
 MOM_MINP_RATIO = 0.8                     # 动量：窗口内有效收益日至少占 80%
+VOLZ_WINDOW, VOLZ_MINP = 120, 100        # 成交量时序 Z 值：过去 120 个交易日的复权成交量，至少 100 个有效日
 
-PIN_WINDOW = 60                          # PIN：滚动 60 个交易日估计 EKOP 模型
-PIN_MIN_OBS = 50                         # 窗口内至少 50 个有效交易日
+PIN_WINDOW = 120                         # PIN / APIN（adjpin）/ PSOS：滚动 120 个交易日估计 EKOP 与 DY 模型
+PIN_MIN_OBS = 100                        # 窗口内至少 100 个有效交易日
+
+# 去趋势版 DY（adjpin_dt / psos_dt，见 docs/成交笔数去趋势流程.md）：
+#   第一阶段（count_forecast.py）预测每只股票每天的正常总笔数 m；第二阶段把 m 作为曝光项放进 EKOP / DY 似然
+COUNT_BASE_WINDOWS = {60: 40, 20: 15, 5: 4}   # 自身对数笔数基准：回看天数 → 最少有效天数
+COUNT_MIN_TRAIN_DAYS = 40                # 逐月扩展窗口重估：训练样本不足 40 个交易日的月份不预测
+PIN_DT_WINDOW = 120                      # 带曝光的 EKOP / DY：滚动 120 个交易日估计
+PIN_DT_MIN_OBS = 100                     # 窗口内至少 100 个同时有 B、S 和 m 的交易日
+
+GPIN_WINDOW = 120                        # GPIN（Duarte, Hu & Young 2020）：滚动 120 个交易日估计
+GPIN_MIN_OBS = 100                       # 窗口内至少 100 个有效交易日（与 PIN / APIN 口径一致）
 
 DPIN_REG_WINDOW = 60                     # DPIN 回归：滚动 60 个交易日的 bar
 DPIN_REG_MIN_OBS = 480                   # 回归至少 480 个有效 bar（约 30 天）
@@ -66,21 +77,35 @@ DPIN_CR_BARS = 10                        # DPIN_DISP：过去 10 个 bar 的累�
 DPIN_SMOOTH = 20                         # 最终因子 = 日度值的 20 日滚动均值
 DPIN_SMOOTH_MINP = 15                    # 20 日内至少 15 个有效日度值
 
-FACTORS = ["volatility", "size", "mom_1m", "mom_3m", "mom_12m",
-           "pin", "dpin_base", "dpin_disp", "dpin_size"]
+# 第 2~4 步评估的因子列表（11 个）。
+# 第 1 步照常生成 psos、psos_dt、dpin_disp、dpin_size 的因子文件，但它们不参与第 2~4 步。
+# 带曝光的 EKOP 结果（pin_dt）只保留在缓存 cache/pin_dt_w120/ 中，不生成因子文件、不参与评估。
+# adjpin 在报告中显示为 “APIN”、dpin_base 显示为 “DPIN”，但内部键名（因子文件名、缓存列名）不变。
+FACTORS = ["volatility", "size", "mom_1m", "mom_3m", "mom_12m", "volume_z",
+           "pin", "adjpin", "adjpin_dt", "gpin", "dpin_base"]
 FACTOR_LABELS = {
     "volatility": "波动率（252日）",
     "size": "规模（252日平均总市值）",
     "mom_1m": "1个月动量",
     "mom_3m": "3个月动量",
     "mom_12m": "12个月动量",
-    "pin": "PIN（EKOP，60日MLE）",
-    "dpin_base": "DPIN_BASE（20日均值）",
+    "volume_z": "成交量（120日时序Z值）",
+    "pin": "PIN（EKOP，120日MLE）",
+    "adjpin": "APIN（DY，120日MLE）",
+    "psos": "PSOS（DY，120日MLE）",
+    "adjpin_dt": "APIN（去趋势，120日MLE）",
+    "psos_dt": "PSOS（去趋势，120日MLE）",
+    "gpin": "GPIN（DHY，120日MLE）",
+    "dpin_base": "DPIN（20日均值）",
     "dpin_disp": "DPIN_DISP（20日均值）",
     "dpin_size": "DPIN_SIZE（20日均值）",
 }
 
-# 回测区间：所有因子在股票池中的有效覆盖率均不低于该阈值的第一个交易日
+# 回测区间起点：固定为交易日历上不早于该日期的第一个交易日（2025-01-01 为假日，
+# 实际为 2025 年第一个交易日），所有因子共用
+BACKTEST_START = "2025-01-01"
+# 覆盖率一致性检查：固定起点当天各因子在股票池中的有效覆盖率应不低于该阈值，
+# 低于时仅打印警告（不再用于决定起点）
 BACKTEST_MIN_COVERAGE = 0.8
 TRADING_DAYS = 252
 
@@ -269,21 +294,31 @@ def backtest_window(factors: dict[str, pd.DataFrame], universe: pd.DataFrame,
                     sell_date: pd.Series | None = None) -> tuple[pd.Timestamp, pd.Timestamp]:
     """回测区间（均指因子日期 t）。
 
-    起点：所有因子在当日股票池中的非缺失比例都 ≥ BACKTEST_MIN_COVERAGE 的第一个交易日；
+    起点：固定为交易日历（股票池日期）上不早于 BACKTEST_START（2025-01-01）的第一个交易日，
+          即 2025 年第一个交易日；
     终点：行情日历上存在 t+2 日开盘价（sell_date 非空）、且股票池中有远期收益
           ret_oo[t] = open(t+2)/open(t+1) − 1 的最后一个交易日。
     所有因子使用同一区间。
+
+    一致性检查：若固定起点当天某个因子在股票池中的非缺失比例低于 BACKTEST_MIN_COVERAGE，
+    用 log 打印警告（因子名与覆盖率），不中断运行。
     """
     dates = universe.index
-    n_univ = universe.sum(axis=1)
-    ok = pd.Series(True, index=dates)
-    for f in factors.values():
-        fv = f.reindex(index=dates, columns=universe.columns)
-        cov = (fv.notna() & universe).sum(axis=1) / n_univ
-        ok &= cov >= BACKTEST_MIN_COVERAGE
-    if not ok.any():
-        raise SystemExit("没有任何交易日满足所有因子的覆盖率要求")
-    start = ok[ok].index[0]
+    after = dates[dates >= pd.Timestamp(BACKTEST_START)]
+    if len(after) == 0:
+        raise SystemExit(f"交易日历上没有不早于 {BACKTEST_START} 的交易日")
+    start = after[0]
+
+    # 覆盖率一致性检查（只检查固定起点当天，不影响起点）
+    u0 = universe.loc[start]
+    n0 = int(u0.sum())
+    for name, f in factors.items():
+        fv = f.reindex(index=[start], columns=universe.columns).iloc[0]
+        cov = float((fv.notna() & u0).sum()) / n0 if n0 > 0 else float("nan")
+        if not cov >= BACKTEST_MIN_COVERAGE:
+            log(f"警告：回测起点 {start:%Y-%m-%d} 因子 {name} 的覆盖率为 {cov:.1%}，"
+                f"低于 {BACKTEST_MIN_COVERAGE:.0%}")
+
     nr = fwd_ret.reindex(index=dates, columns=universe.columns)
     has_ret = (nr.notna() & universe).sum(axis=1) > 0
     if sell_date is not None:

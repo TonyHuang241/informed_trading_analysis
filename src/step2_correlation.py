@@ -6,8 +6,8 @@
     .venv\\Scripts\\python.exe src\\step2_correlation.py
 
 方法：每个交易日在当日股票池（≈沪深 300 成分股）内计算各因子两两之间的截面相关系数，
-再对所有交易日取平均。样本区间与第 3 步回测区间相同（起点 = 所有因子覆盖率达标的第一天，
-终点 = 存在 t+2 日开盘价的最后一个因子日期 t）。
+再对所有交易日取平均。样本区间与第 3 步回测区间相同（起点固定为 2025-01-01 之后的第一个交易日，
+即 2025 年第一个交易日，见 common.BACKTEST_START；终点 = 存在 t+2 日开盘价的最后一个因子日期 t）。
     * Spearman（秩相关）：output/factor_correlation.csv（主结果）
     * Pearson：            output/factor_correlation_pearson.csv（规模取对数后计算）
 两两相关只用两个因子都不缺失的股票（pairwise）。
